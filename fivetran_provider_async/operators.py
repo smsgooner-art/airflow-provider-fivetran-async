@@ -23,6 +23,7 @@ from fivetran_provider_async import __version__
 from fivetran_provider_async.hooks import FivetranHook
 from fivetran_provider_async.triggers import FivetranTrigger
 from fivetran_provider_async.utils.operator_utils import datasets
+from fivetran_provider_async.utils.schedule_utils import ensure_latest_scheduled_run
 
 
 class RegistryLink(BaseOperatorLink):
@@ -44,7 +45,7 @@ class FivetranOperator(BaseOperator):
     `FivetranOperator` submits a Fivetran sync job , and polls for its status on the
     airflow trigger.`FivetranOperator` requires that you specify the `connector_id` of
     the sync job to start. You can find `connector_id` in the Settings page of the connector
-    you configured in the `Fivetran dashboard <https://fivetran.com/dashboard/connectors>`_.
+    you configured in the `Fivetran dashboard `_.
     If you do not want to run `FivetranOperator` in async mode you can set `deferrable` to
     False in operator.
 
@@ -61,9 +62,14 @@ class FivetranOperator(BaseOperator):
     :param schedule_type: schedule type. Default is "manual" which takes the connector off Fivetran schedule.
     :param poll_frequency: Time in seconds that the job should wait in between each try.
     :param reschedule_wait_time: Optional, if connector is in reset state,
-            number of seconds to wait before restarting the sync.
+        number of seconds to wait before restarting the sync.
     :param deferrable: Run operator in deferrable mode. Default is True.
     :param wait_for_completion: Wait for Fivetran sync to complete to finish the task.
+    :param skip_if_not_latest_schedule: If True, skip (AirflowSkipException) when this DAG run is not
+        the latest scheduled run. Avoids Fivetran API calls during catchup/backfill.
+    :param stale_idle_timeout_seconds: If set, fail when the connector returns to an idle state
+        (e.g. ``scheduled``) after syncing was observed, without ``succeeded_at``/``failed_at`` advancing
+        past the pre-sync baseline for this many seconds. Follow-up to infinite polling cases in #216.
     """
 
     operator_extra_links = (RegistryLink(),)
@@ -84,6 +90,8 @@ class FivetranOperator(BaseOperator):
         reschedule_wait_time: int = 0,
         deferrable: bool = True,
         wait_for_completion: bool = True,
+        skip_if_not_latest_schedule: bool = False,
+        stale_idle_timeout_seconds: int | None = None,
         **kwargs,
     ) -> None:
         self.connector_id = connector_id
@@ -110,10 +118,17 @@ class FivetranOperator(BaseOperator):
         self.reschedule_wait_time = reschedule_wait_time
         self.wait_for_completion = wait_for_completion
         self.deferrable = deferrable
+        self.skip_if_not_latest_schedule = skip_if_not_latest_schedule
+        self.stale_idle_timeout_seconds = stale_idle_timeout_seconds
         super().__init__(**kwargs)
 
+    def pre_execute(self, context: Context) -> None:
+        if self.skip_if_not_latest_schedule:
+            ensure_latest_scheduled_run(context)
+        super().pre_execute(context)
+
     def execute(self, context: Context) -> None | str:
-        """Start the sync using synchronous hook"""
+        """Start sync and poll for completion."""
         hook = self.hook
         hook.prep_connector(self._connector_id, self.schedule_type)
         last_sync = self._sync(hook)
@@ -122,12 +137,16 @@ class FivetranOperator(BaseOperator):
             return last_sync
 
         last_sync_dt: pendulum.DateTime = pendulum.parse(last_sync)
+        poll_started_at = pendulum.now("UTC")
 
         is_completed = self.hook.is_synced_after_target_time(
             self._connector_id,
             last_sync_dt,
-            propagate_failures_forward=False,
-            always_wait_when_syncing=True,
+            propagate_failures_forward=True,
+            always_wait_when_syncing=False,
+            stale_idle_timeout_seconds=self.stale_idle_timeout_seconds,
+            saw_syncing=False,
+            poll_started_at=poll_started_at,
         )
 
         if is_completed:
@@ -143,31 +162,45 @@ class FivetranOperator(BaseOperator):
                     poke_interval=self.poll_frequency,
                     reschedule_wait_time=self.reschedule_wait_time,
                     previous_completed_at=last_sync_dt,
+                    stale_idle_timeout_seconds=self.stale_idle_timeout_seconds,
                 ),
                 method_name="execute_complete",
             )
 
-        self._wait_synchronously(last_sync_dt)
+        self._wait_synchronously(last_sync_dt, poll_started_at)
         return None
 
-    def _wait_synchronously(self, last_sync: pendulum.DateTime) -> None:
+    def _wait_synchronously(self, last_sync: pendulum.DateTime, poll_started_at: pendulum.DateTime) -> None:
         """
         Wait for the task synchronously.
 
         It is recommended that you do not use this, and instead set
-        `deferrable=True` and use a Triggerer if you want to wait for the task
+        ``deferrable=True`` and use a Triggerer if you want to wait for the task
         to complete.
         """
+        saw_syncing = False
         while True:
+            connector_details = self.hook.get_connector(self._connector_id)
+            sync_state = connector_details["status"]["sync_state"]
+            if sync_state == "syncing":
+                saw_syncing = True
+
             is_completed = self.hook.is_synced_after_target_time(
-                self._connector_id, last_sync, propagate_failures_forward=False, always_wait_when_syncing=True
+                self._connector_id,
+                last_sync,
+                propagate_failures_forward=True,
+                always_wait_when_syncing=False,
+                stale_idle_timeout_seconds=self.stale_idle_timeout_seconds,
+                saw_syncing=saw_syncing,
+                poll_started_at=poll_started_at,
+                connector_details=connector_details,
             )
             if is_completed:
                 return
-            else:
-                self.log.info("sync is still running...")
-                self.log.info("sleeping for %s seconds.", self.poll_frequency)
-                sleep(self.poll_frequency)
+
+            self.log.info("sync is still running...")
+            self.log.info("sleeping for %s seconds.", self.poll_frequency)
+            sleep(self.poll_frequency)
 
     @cached_property
     def hook(self) -> FivetranHook:
@@ -220,8 +253,6 @@ class FivetranOperator(BaseOperator):
             OwnershipJobFacetOwners,
         )
 
-        # Should likely use the sync hook here to ensure that OpenLineage data is
-        # returned before the timeout.
         hook = self.hook
         connector_response = hook.get_connector(self.connector_id)
         groups_response = hook.get_groups(connector_response["group_id"])

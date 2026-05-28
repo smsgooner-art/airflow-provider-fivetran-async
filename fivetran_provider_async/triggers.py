@@ -4,6 +4,7 @@ import asyncio
 from typing import Any, AsyncIterator, Dict, Tuple
 
 import pendulum
+from airflow.exceptions import AirflowException
 from airflow.triggers.base import BaseTrigger, TriggerEvent
 
 from fivetran_provider_async.hooks import FivetranHookAsync
@@ -20,9 +21,10 @@ class FivetranTrigger(BaseTrigger):
         initialization.
     :param xcom: If used, FivetranSensor receives timestamp of previously
         completed sync
-    :param poke_interval:  polling period in seconds to check for the status
+    :param poke_interval: polling period in seconds to check for the status
     :param reschedule_wait_time: Optional, if connector is in reset state,
-            number of seconds to wait before restarting the sync.
+        number of seconds to wait before restarting the sync.
+    :param stale_idle_timeout_seconds: Optional timeout for stale idle detection (see hook).
     """
 
     def __init__(
@@ -34,6 +36,7 @@ class FivetranTrigger(BaseTrigger):
         xcom: str = "",
         poke_interval: float = 4.0,
         reschedule_wait_time: int | None = None,
+        stale_idle_timeout_seconds: int | None = None,
     ):
         super().__init__()
         self.task_id = task_id
@@ -43,6 +46,7 @@ class FivetranTrigger(BaseTrigger):
         self.xcom = xcom
         self.poke_interval = poke_interval
         self.reschedule_wait_time = reschedule_wait_time
+        self.stale_idle_timeout_seconds = stale_idle_timeout_seconds
 
     def serialize(self) -> Tuple[str, Dict[str, Any]]:
         """Serializes FivetranTrigger arguments and classpath."""
@@ -56,6 +60,7 @@ class FivetranTrigger(BaseTrigger):
                 "previous_completed_at": self.previous_completed_at,
                 "xcom": self.xcom,
                 "reschedule_wait_time": self.reschedule_wait_time,
+                "stale_idle_timeout_seconds": self.stale_idle_timeout_seconds,
             },
         )
 
@@ -68,10 +73,32 @@ class FivetranTrigger(BaseTrigger):
             hook = FivetranHookAsync(fivetran_conn_id=self.fivetran_conn_id)
             if self.previous_completed_at is None:
                 self.previous_completed_at = await hook.get_last_sync_async(self.connector_id, self.xcom)
+
+            poll_started_at = pendulum.now("UTC")
+            saw_syncing = False
+
             while True:
-                res = await hook.get_sync_status_async(
-                    self.connector_id, self.previous_completed_at, self.reschedule_wait_time
-                )
+                connector_details = await hook.get_connector_async(self.connector_id)
+                sync_state = connector_details["status"]["sync_state"]
+                if sync_state == "syncing":
+                    saw_syncing = True
+
+                try:
+                    res = await hook.is_synced_after_target_time_async(
+                        connector_id=self.connector_id,
+                        completed_after_time=self.previous_completed_at,
+                        reschedule_wait_time=self.reschedule_wait_time,
+                        always_wait_when_syncing=False,
+                        propagate_failures_forward=True,
+                        stale_idle_timeout_seconds=self.stale_idle_timeout_seconds,
+                        saw_syncing=saw_syncing,
+                        poll_started_at=poll_started_at,
+                        connector_details=connector_details,
+                    )
+                except AirflowException as exc:
+                    yield TriggerEvent({"status": "error", "message": str(exc)})
+                    return
+
                 if res == "success":
                     self.previous_completed_at = await hook.get_last_sync_async(self.connector_id)
                     msg = "Fivetran connector %s finished syncing at %s" % (
@@ -86,13 +113,10 @@ class FivetranTrigger(BaseTrigger):
                         }
                     )
                     return
-                elif res == "pending":
-                    self.log.info("sync is still running...")
-                    self.log.info("sleeping for %s seconds.", self.poke_interval)
-                    await asyncio.sleep(self.poke_interval)
-                else:
-                    yield TriggerEvent({"status": "error", "message": "error"})
-                    return
+
+                self.log.info("sync is still running...")
+                self.log.info("sleeping for %s seconds.", self.poke_interval)
+                await asyncio.sleep(self.poke_interval)
         except Exception as e:
             yield TriggerEvent({"status": "error", "message": str(e)})
             return

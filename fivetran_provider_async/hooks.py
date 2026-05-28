@@ -466,6 +466,10 @@ class FivetranHook(BaseHook):
         reschedule_wait_time: int | None = None,
         always_wait_when_syncing: bool = False,
         propagate_failures_forward: bool = True,
+        stale_idle_timeout_seconds: int | None = None,
+        saw_syncing: bool = False,
+        poll_started_at: datetime | None = None,
+        connector_details: dict[str, Any] | None = None,
     ) -> bool:
         """
         For sensor, return True if connector's 'succeeded_at' field has updated.
@@ -493,7 +497,8 @@ class FivetranHook(BaseHook):
         """
         # @todo Need logic here to tell if the sync is not running at all and not
         # likely to run in the near future.
-        connector_details = self.get_connector(connector_id)
+        if connector_details is None:
+            connector_details = self.get_connector(connector_id)
         return self._determine_if_synced_from_connector_details(
             connector_id=connector_id,
             connector_details=connector_details,
@@ -501,6 +506,9 @@ class FivetranHook(BaseHook):
             reschedule_wait_time=reschedule_wait_time,
             always_wait_when_syncing=always_wait_when_syncing,
             propagate_failures_forward=propagate_failures_forward,
+            stale_idle_timeout_seconds=stale_idle_timeout_seconds,
+            saw_syncing=saw_syncing,
+            poll_started_at=poll_started_at,
         )
 
     def _determine_if_synced_from_connector_details(
@@ -511,6 +519,9 @@ class FivetranHook(BaseHook):
         reschedule_wait_time: int | None = None,
         always_wait_when_syncing: bool = False,
         propagate_failures_forward: bool = True,
+        stale_idle_timeout_seconds: int | None = None,
+        saw_syncing: bool = False,
+        poll_started_at: datetime | None = None,
     ) -> bool:
         succeeded_at = self._parse_timestamp(connector_details["succeeded_at"])
         failed_at = self._parse_timestamp(connector_details["failed_at"])
@@ -542,6 +553,26 @@ class FivetranHook(BaseHook):
 
         # if sync in rescheduled start, wait for time recommended by Fivetran
         # or manually specified, then restart sync
+
+        if (
+            stale_idle_timeout_seconds is not None
+            and poll_started_at is not None
+            and saw_syncing
+            and sync_state in {"scheduled", "paused"}
+            and succeeded_at <= completed_after_time
+            and failed_at <= completed_after_time
+        ):
+            idle_seconds = (pendulum.now("UTC") - pendulum.instance(poll_started_at)).total_seconds()
+            if idle_seconds >= stale_idle_timeout_seconds:
+                service_name = connector_details["service"]
+                schema_name = connector_details["schema"]
+                raise AirflowException(
+                    f"Fivetran sync for connector {connector_id} appears stale: "
+                    f"sync_state={sync_state!r} for {int(idle_seconds)}s without timestamp movement "
+                    f"since sync trigger; please see logs at "
+                    f"{self._connector_ui_url_logs(service_name, schema_name)}"
+                )
+
         if sync_state == "rescheduled" and connector_details["schedule_type"] == "manual":
             self.log.info('Connector is in "rescheduled" state and needs to be manually restarted')
             self.pause_and_restart(
@@ -747,6 +778,10 @@ class FivetranHookAsync(FivetranHook):
         reschedule_wait_time: int | None = None,
         always_wait_when_syncing: bool = False,
         propagate_failures_forward: bool = True,
+        stale_idle_timeout_seconds: int | None = None,
+        saw_syncing: bool = False,
+        poll_started_at: datetime | None = None,
+        connector_details: dict[str, Any] | None = None,
     ) -> str:
         """
         For sensor, return True if connector's 'succeeded_at' field has updated.
@@ -772,7 +807,8 @@ class FivetranHookAsync(FivetranHook):
             `completed_after_time > failed_at > succeeded_at` is considered a
             fail condition.
         """
-        connector_details = await self.get_connector_async(connector_id)
+        if connector_details is None:
+            connector_details = await self.get_connector_async(connector_id)
         is_completed = self._determine_if_synced_from_connector_details(
             connector_id=connector_id,
             connector_details=connector_details,
@@ -780,6 +816,9 @@ class FivetranHookAsync(FivetranHook):
             reschedule_wait_time=reschedule_wait_time,
             always_wait_when_syncing=always_wait_when_syncing,
             propagate_failures_forward=propagate_failures_forward,
+            stale_idle_timeout_seconds=stale_idle_timeout_seconds,
+            saw_syncing=saw_syncing,
+            poll_started_at=poll_started_at,
         )
         if is_completed:
             return "success"
